@@ -4,11 +4,11 @@ import { useApiStore } from '../store/apiStore';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
-import { prettifyJson, getStatusColor } from '../lib/utils';
+import { prettifyJson, getStatusColor, formatTime, formatBytes } from '../lib/utils';
 import { cn } from '../lib/utils';
 
 export function ResponseViewer() {
-  const { activeTab, responses, requestHistory, clearHistory, runReports } = useApiStore();
+  const { activeTab, responses, requestHistory, clearHistory, runReports, requests, openTab } = useApiStore();
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [responseSearch, setResponseSearch] = useState('');
 
@@ -67,11 +67,11 @@ export function ResponseViewer() {
             </div>
             <div className="flex items-center space-x-2">
               <span className="text-xs font-medium">Time:</span>
-              <span className="text-xs text-muted-foreground">{response.time}ms</span>
+              <span className="text-xs text-muted-foreground">{formatTime(response.time)}</span>
             </div>
             <div className="flex items-center space-x-2">
               <span className="text-xs font-medium">Size:</span>
-              <span className="text-xs text-muted-foreground">{response.size} bytes</span>
+              <span className="text-xs text-muted-foreground">{formatBytes(response.size)}</span>
             </div>
             {response.testSummary && (
               <div className="flex items-center space-x-2">
@@ -105,7 +105,7 @@ export function ResponseViewer() {
 
       <div className="flex-1 overflow-hidden">
         <Tabs defaultValue="pretty" className="h-full flex flex-col">
-          <TabsList className="flex w-full h-auto justify-start gap-1 overflow-x-auto whitespace-nowrap rounded-none border-b border-border bg-muted/70 p-1">
+          <TabsList className="flex w-full h-auto flex-wrap justify-start gap-1 rounded-none border-b border-border bg-muted/70 p-1">
             <TabsTrigger className="shrink-0" value="pretty">Pretty</TabsTrigger>
             <TabsTrigger className="shrink-0" value="raw">Raw</TabsTrigger>
             <TabsTrigger className="shrink-0" value="headers">Headers</TabsTrigger>
@@ -148,8 +148,17 @@ export function ResponseViewer() {
             </div>
             <div className="space-y-2">
               {requestHistory.length === 0 && <p className="text-xs text-muted-foreground">No history yet.</p>}
-              {requestHistory.map((entry) => (
-                <div key={entry.id} className="p-2 rounded border border-border bg-card text-sm flex items-center justify-between">
+              {requestHistory.map((entry) => {
+                const canOpen = requests.some((req) => req.id === entry.requestId);
+                return (
+                <button
+                  type="button"
+                  key={entry.id}
+                  disabled={!canOpen}
+                  onClick={() => openTab(entry.requestId)}
+                  title={canOpen ? 'Open this request' : 'This request was deleted'}
+                  className="w-full text-left p-2 rounded border border-border bg-card text-sm flex items-center justify-between hover:bg-accent disabled:cursor-default disabled:opacity-70 disabled:hover:bg-card"
+                >
                   <div>
                     <div className="font-mono text-xs text-muted-foreground">{entry.method} {entry.url}</div>
                     <div className="flex items-center gap-2">
@@ -169,8 +178,9 @@ export function ResponseViewer() {
                     </div>
                   </div>
                   <div className="text-xs text-muted-foreground flex items-center gap-1"><Clock3 className="h-3 w-3" />{entry.time}ms</div>
-                </div>
-              ))}
+                </button>
+                );
+              })}
             </div>
           </TabsContent>
 

@@ -1,47 +1,6 @@
 import { httpClient } from './httpClient';
 import type { LoadTestResult, LoadTestSummary, Request } from '@/store/apiStore';
-
-interface BuildRequestOptionsArgs {
-  request: Request;
-  interpolate: (value: string) => string;
-}
-
-function buildRequestOptions({ request, interpolate }: BuildRequestOptionsArgs) {
-  const headers: Record<string, string> = {};
-  request.headers
-    .filter((header) => header.enabled && header.key && header.value)
-    .forEach((header) => {
-      headers[header.key] = interpolate(header.value);
-    });
-
-  const params: Record<string, string> = {};
-  request.queryParams
-    .filter((param) => param.enabled && param.key && param.value)
-    .forEach((param) => {
-      params[param.key] = interpolate(param.value);
-    });
-
-  let body: unknown;
-  if (request.body.type === 'json' && request.body.content) {
-    const content = interpolate(request.body.content);
-    try {
-      body = JSON.parse(content);
-    } catch {
-      body = content;
-    }
-  } else if (request.body.type === 'text') {
-    body = interpolate(request.body.content);
-  }
-
-  return {
-    method: request.method,
-    url: interpolate(request.url),
-    headers,
-    params,
-    body,
-    timeoutMs: request.settings.timeoutMs,
-  } as const;
-}
+import { buildRequestPayload } from './requestBuilder';
 
 function quantile(sortedValues: number[], percentile: number): number {
   if (sortedValues.length === 0) return 0;
@@ -55,7 +14,7 @@ export async function runLoadTest(request: Request, interpolate: (value: string)
   const delayMs = Math.max(0, request.settings.loadTest?.delayMs ?? 0);
   const startTime = performance.now();
 
-  const requestOptions = buildRequestOptions({ request, interpolate });
+  const requestOptions = buildRequestPayload(request, interpolate);
 
   const results: LoadTestResult[] = [];
   let nextIteration = 1;

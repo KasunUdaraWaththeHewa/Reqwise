@@ -4,6 +4,8 @@ Reqwise is a local-first API client inspired by Postman, built with React + Vite
 
 ## What is implemented now
 
+For the full feature checklist and roadmap, see [docs/FEATURES.md](docs/FEATURES.md).
+
 ### Core request workflow
 - HTTP methods: GET, POST, PUT, DELETE, PATCH
 - URL editor, query params editor, headers editor, body editor (none/json/text)

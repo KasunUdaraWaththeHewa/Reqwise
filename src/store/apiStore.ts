@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 
 import { indexedDbStorage } from '@/lib/indexedDbStorage';
+import { createId } from '@/lib/requestBuilder';
 
 export interface EnvVariable {
   id: string;
@@ -189,60 +190,62 @@ interface ApiState {
   addRunReport: (report: Omit<CollectionRunReport, 'id' | 'createdAt'>) => void;
 }
 
+/** Default shape for a new, empty request. */
+export function createBlankRequest(): Omit<Request, 'id' | 'createdAt'> {
+  return {
+    name: 'New Request',
+    method: 'GET',
+    url: 'https://',
+    headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
+    queryParams: [],
+    body: { type: 'none', content: '' },
+    settings: {
+      timeoutMs: 30000,
+      loadTest: { iterations: 10, concurrency: 2, delayMs: 0 },
+      automation: { enabled: false, intervalMs: 60000, maxRuns: 0, stopOnFailure: false },
+    },
+    auth: { type: 'none', token: '', username: '', password: '', apiKeyHeader: 'X-API-Key', apiKeyValue: '' },
+    envVars: [],
+    tests: [],
+  };
+}
+
+// Earlier versions seeded every workspace with this sample request.
+const LEGACY_SAMPLE_REQUEST_ID = 'default-request';
+const LEGACY_SAMPLE_URL = 'https://jsonplaceholder.typicode.com';
+
+/** Removes the old sample request from saved workspaces, unless the user has pointed it at another URL. */
+function removeLegacySampleRequest(state: Partial<ApiState>): Partial<ApiState> {
+  const sample = state.requests?.find((req) => req.id === LEGACY_SAMPLE_REQUEST_ID);
+  if (!sample || !String(sample.url ?? '').startsWith(LEGACY_SAMPLE_URL)) return state;
+
+  const tabs = (state.tabs ?? []).filter((tab) => tab.requestId !== LEGACY_SAMPLE_REQUEST_ID);
+  const { [LEGACY_SAMPLE_REQUEST_ID]: _removed, ...responses } = state.responses ?? {};
+  return {
+    ...state,
+    requests: (state.requests ?? []).filter((req) => req.id !== LEGACY_SAMPLE_REQUEST_ID),
+    collections: (state.collections ?? []).map((col) => ({
+      ...col,
+      requests: col.requests.filter((id) => id !== LEGACY_SAMPLE_REQUEST_ID),
+    })),
+    tabs,
+    responses,
+    activeTab: tabs.some((tab) => tab.id === state.activeTab) ? state.activeTab : tabs[0]?.id ?? null,
+  };
+}
+
 export const useApiStore = create<ApiState>()(persist((set, get) => ({
   collections: [
     {
       id: 'default',
       name: 'My Workspace',
-      requests: ['default-request'],
+      requests: [],
       isExpanded: true,
     },
   ],
-  requests: [
-    {
-      id: 'default-request',
-      name: 'Sample API Call',
-      method: 'GET',
-      url: 'https://jsonplaceholder.typicode.com/posts/1',
-      headers: [
-        { key: 'Content-Type', value: 'application/json', enabled: true },
-      ],
-      queryParams: [],
-      body: {
-        type: 'none',
-        content: '',
-      },
-      auth: {
-        type: 'none',
-        token: '',
-        username: '',
-        password: '',
-        apiKeyHeader: 'X-API-Key',
-        apiKeyValue: '',
-      },
-      settings: {
-        timeoutMs: 30000,
-        loadTest: {
-          iterations: 10,
-          concurrency: 2,
-          delayMs: 0,
-        },
-        automation: {
-          enabled: false,
-          intervalMs: 60000,
-          maxRuns: 0,
-          stopOnFailure: false,
-        },
-      },
-      envVars: [],
-      tests: [],
-      createdAt: Date.now(),
-    },
-  ],
-  activeTab: 'default-request',
-  tabs: [
-    { id: 'default-request', requestId: 'default-request', isModified: false },
-  ],
+  requests: [],
+  activeTab: null,
+  tabs: [],
   responses: {},
   requestHistory: [],
   searchQuery: '',
@@ -253,7 +256,7 @@ export const useApiStore = create<ApiState>()(persist((set, get) => ({
   runReports: [],
 
   addCollection: (name) => {
-    const id = `collection-${Date.now()}`;
+    const id = createId('collection');
     set((state) => ({
       collections: [
         ...state.collections,
@@ -277,7 +280,7 @@ export const useApiStore = create<ApiState>()(persist((set, get) => ({
   },
 
   addRequest: (collectionId, request) => {
-    const id = `request-${Date.now()}`;
+    const id = createId('request');
     const newRequest: Request = {
       ...request,
       id,
@@ -308,15 +311,21 @@ export const useApiStore = create<ApiState>()(persist((set, get) => ({
   },
 
   deleteRequest: (id) => {
-    set((state) => ({
-      requests: state.requests.filter((req) => req.id !== id),
-      collections: state.collections.map((col) => ({
-        ...col,
-        requests: col.requests.filter((reqId) => reqId !== id),
-      })),
-      tabs: state.tabs.filter((tab) => tab.requestId !== id),
-      activeTab: state.activeTab === id ? state.tabs[0]?.id || null : state.activeTab,
-    }));
+    set((state) => {
+      const remainingTabs = state.tabs.filter((tab) => tab.requestId !== id);
+      const activeStillOpen = remainingTabs.some((tab) => tab.id === state.activeTab);
+      const { [id]: _removed, ...remainingResponses } = state.responses;
+      return {
+        requests: state.requests.filter((req) => req.id !== id),
+        collections: state.collections.map((col) => ({
+          ...col,
+          requests: col.requests.filter((reqId) => reqId !== id),
+        })),
+        tabs: remainingTabs,
+        responses: remainingResponses,
+        activeTab: activeStillOpen ? state.activeTab : remainingTabs[0]?.id ?? null,
+      };
+    });
   },
 
   duplicateRequest: (id) => {
@@ -381,7 +390,7 @@ export const useApiStore = create<ApiState>()(persist((set, get) => ({
       requestHistory: request
         ? [
             {
-              id: `history-${Date.now()}`,
+              id: createId('history'),
               requestId,
               method: request.method,
               url: request.url,
@@ -443,7 +452,7 @@ export const useApiStore = create<ApiState>()(persist((set, get) => ({
     set((state) => ({
       runReports: [
         {
-          id: `report-${Date.now()}`,
+          id: createId('report'),
           createdAt: Date.now(),
           ...report,
         },
@@ -453,6 +462,11 @@ export const useApiStore = create<ApiState>()(persist((set, get) => ({
   },
 }), {
   name: 'reqwise-store',
+  version: 1,
+  migrate: (persistedState, version) => {
+    const state = (persistedState ?? {}) as Partial<ApiState>;
+    return (version < 1 ? removeLegacySampleRequest(state) : state) as ApiState;
+  },
   storage: createJSONStorage(() => indexedDbStorage),
   partialize: (state) => ({
     collections: state.collections,

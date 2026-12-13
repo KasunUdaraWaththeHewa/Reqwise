@@ -1,8 +1,10 @@
 import React, { useRef, useState } from 'react';
 import { httpClient } from '../lib/httpClient';
+import { buildRequestPayload, createInterpolator } from '../lib/requestBuilder';
+import { runAssertions } from '../lib/requestRuntime';
 import { parseCurlToRequest, parseOpenApiSpec, parsePostmanCollection, normalizeRequest } from '../lib/importExport';
 import { ChevronRight, ChevronDown, Plus, Search, Folder, File, Copy, Trash2, Upload, Download } from 'lucide-react';
-import { useApiStore } from '../store/apiStore';
+import { createBlankRequest, useApiStore } from '../store/apiStore';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { cn } from '../lib/utils';
@@ -42,22 +44,7 @@ export function Sidebar() {
   };
 
   const handleAddRequest = (collectionId: string) => {
-    addRequest(collectionId, {
-      name: 'New Request',
-      method: 'GET',
-      url: 'https://',
-      headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
-      queryParams: [],
-      body: { type: 'none', content: '' },
-      settings: {
-        timeoutMs: 30000,
-        loadTest: { iterations: 10, concurrency: 2, delayMs: 0 },
-        automation: { enabled: false, intervalMs: 60000, maxRuns: 0, stopOnFailure: false },
-      },
-      auth: { type: 'none', token: '', username: '', password: '', apiKeyHeader: 'X-API-Key', apiKeyValue: '' },
-      envVars: [],
-      tests: [],
-    });
+    addRequest(collectionId, createBlankRequest());
   };
 
 
@@ -70,15 +57,29 @@ export function Sidebar() {
     let totalTime = 0;
 
     for (const requestId of collection.requests) {
-      const req = requests.find((r) => r.id === requestId);
+      // Read fresh state each time so variables or edits made during the run are respected.
+      const state = useApiStore.getState();
+      const req = state.requests.find((r) => r.id === requestId);
       if (!req) continue;
       try {
-        const response = await httpClient.request({ method: req.method, url: req.url, headers: Object.fromEntries(req.headers.filter((h) => h.enabled).map((h) => [h.key, h.value])) });
-        setResponse(req.id, response);
+        const interpolate = createInterpolator(req, state);
+        const response = await httpClient.request(buildRequestPayload(req, interpolate));
+        const { results, summary } = runAssertions(response, req.tests ?? []);
+        setResponse(req.id, { ...response, testResults: results, testSummary: summary });
         totalTime += response.time;
-        if (response.status >= 200 && response.status < 400) passed += 1;
+        const ok = response.status >= 200 && response.status < 400 && summary.failed === 0;
+        if (ok) passed += 1;
         else failed += 1;
-      } catch {
+      } catch (error) {
+        const failure = error as { status?: number; statusText?: string; data?: unknown; time?: number };
+        setResponse(req.id, {
+          status: failure.status ?? 0,
+          statusText: failure.statusText ?? 'Network Error',
+          headers: {},
+          data: failure.data ?? 'Request failed',
+          time: failure.time ?? 0,
+          size: 0,
+        });
         failed += 1;
       }
     }
@@ -164,25 +165,17 @@ export function Sidebar() {
 
   return (
     <div className="h-full bg-sidebar border-r border-sidebar-border flex flex-col">
-      <div className="p-4 border-b border-sidebar-border">
-        <div className="mb-3 flex items-center gap-2">
-          <img src="/reqwise-logo.svg" alt="Reqwise logo" className="h-7 w-7 rounded-md" />
-          <div>
-            <p className="text-sm font-semibold text-sidebar-foreground">Reqwise</p>
-            <p className="text-[11px] text-muted-foreground">HTTP Testing Tool</p>
-          </div>
-        </div>
-
-        <div className="flex items-center justify-between mb-3 gap-2">
-          <h2 className="text-lg font-semibold text-sidebar-foreground">Collections</h2>
+      <div className="p-3 border-b border-sidebar-border">
+        <div className="flex items-center justify-between mb-2 gap-2">
+          <h2 className="text-sm font-semibold text-sidebar-foreground">Collections</h2>
           <div className="flex items-center gap-1 shrink-0">
-            <Button size="sm" variant="ghost" onClick={handleExportWorkspace} className="h-8 w-8 p-0 hover:bg-sidebar-accent">
+            <Button size="sm" variant="ghost" onClick={handleExportWorkspace} title="Export workspace" aria-label="Export workspace" className="h-8 w-8 p-0 hover:bg-sidebar-accent">
               <Download className="h-4 w-4" />
             </Button>
-            <Button size="sm" variant="ghost" onClick={() => fileInputRef.current?.click()} className="h-8 w-8 p-0 hover:bg-sidebar-accent">
+            <Button size="sm" variant="ghost" onClick={() => fileInputRef.current?.click()} title="Import (Reqwise, Postman, OpenAPI, cURL)" aria-label="Import file" className="h-8 w-8 p-0 hover:bg-sidebar-accent">
               <Upload className="h-4 w-4" />
             </Button>
-            <Button size="sm" variant="ghost" onClick={() => setIsCreatingCollection(true)} className="h-8 w-8 p-0 hover:bg-sidebar-accent">
+            <Button size="sm" variant="ghost" onClick={() => setIsCreatingCollection(true)} title="New collection" aria-label="New collection" className="h-8 w-8 p-0 hover:bg-sidebar-accent">
               <Plus className="h-4 w-4" />
             </Button>
           </div>
@@ -191,7 +184,7 @@ export function Sidebar() {
         <input
           ref={fileInputRef}
           type="file"
-          accept="application/json"
+          accept="application/json,.json,text/plain,.txt,.sh,.curl"
           className="hidden"
           onChange={handleSmartImport}
         />
@@ -237,7 +230,7 @@ export function Sidebar() {
                   <span className="text-sm font-medium text-sidebar-foreground truncate">{collection.name}</span>
                 </div>
                 <div className="opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-1">
-                  <Button size="sm" variant="ghost" onClick={(e) => { e.stopPropagation(); handleRunCollection(collection.id); }} className="h-6 px-2 text-[10px]">Run</Button>
+                  <Button size="sm" variant="ghost" onClick={(e) => { e.stopPropagation(); handleRunCollection(collection.id); }} title="Run all requests in this collection" className="h-6 px-2 text-[10px]">Run</Button>
                   <Button
                     size="sm"
                     variant="ghost"
@@ -245,6 +238,8 @@ export function Sidebar() {
                       e.stopPropagation();
                       handleAddRequest(collection.id);
                     }}
+                    title="New request"
+                    aria-label="New request"
                     className="h-6 w-6 p-0 hover:bg-sidebar-accent"
                   >
                     <Plus className="h-3 w-3" />
@@ -261,7 +256,7 @@ export function Sidebar() {
                         <div className="flex items-center space-x-2 min-w-0">
                           <span className={cn('request-method text-xs', `method-${request!.method.toLowerCase()}`)}>{request!.method}</span>
                           <span className="text-sm text-sidebar-foreground truncate">{request!.name}</span>
-                          {responses[request!.id]?.testSummary && (
+                          {responses[request!.id]?.testSummary && (responses[request!.id].testSummary!.passed + responses[request!.id].testSummary!.failed) > 0 && (
                             <span
                               className={cn(
                                 'text-[10px] px-1.5 py-0.5 rounded font-medium',
@@ -283,6 +278,8 @@ export function Sidebar() {
                           size="sm"
                           variant="ghost"
                           className="h-6 w-6 p-0"
+                          title="Duplicate request"
+                          aria-label="Duplicate request"
                           onClick={(e) => {
                             e.stopPropagation();
                             duplicateRequest(request!.id);
@@ -294,6 +291,8 @@ export function Sidebar() {
                           size="sm"
                           variant="ghost"
                           className="h-6 w-6 p-0 hover:bg-destructive/20"
+                          title="Delete request"
+                          aria-label="Delete request"
                           onClick={(e) => {
                             e.stopPropagation();
                             deleteRequest(request!.id);
