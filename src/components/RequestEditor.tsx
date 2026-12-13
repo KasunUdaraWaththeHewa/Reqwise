@@ -1,15 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Send, Plus, Trash2, Copy, ClipboardPaste, Wand2, XCircle, Gauge } from 'lucide-react';
-import { useApiStore, type EnvVariable, type TestAssertion } from '../store/apiStore';
+import { Send, Plus, Trash2, Copy, ClipboardPaste, Wand2, XCircle, Gauge, Settings2 } from 'lucide-react';
+import { createBlankRequest, useApiStore, type EnvVariable, type TestAssertion } from '../store/apiStore';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Textarea } from './ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
+import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
+import { Label } from './ui/label';
 import { httpClient } from '../lib/httpClient';
 import { interpolateTemplate, runAssertions, toVariableMap } from '../lib/requestRuntime';
 import { buildCurlSnippet, buildPythonSnippet } from '../lib/snippets';
 import { runLoadTest } from '../lib/loadTesting';
+import { buildRequestPayload as buildPayloadForRequest } from '../lib/requestBuilder';
 import { toast } from 'sonner';
 
 function parseKeyValueRows(text: string) {
@@ -110,66 +113,10 @@ export function RequestEditor() {
     return interpolateTemplate(value, variables);
   }, [collectionScopedVars, globalEnvVars, requestEnvVars, workspaceEnvVars]);
 
-  const buildRequestPayload = useCallback(() => {
-    if (!activeRequest) return null;
-
-    const headers: Record<string, string> = {};
-    activeRequest.headers
-      .filter((h) => h.enabled && h.key && h.value)
-      .forEach((h) => {
-        headers[h.key] = interpolate(h.value);
-      });
-
-    const params: Record<string, string> = {};
-    activeRequest.queryParams
-      .filter((p) => p.enabled && p.key && p.value)
-      .forEach((p) => {
-        params[p.key] = interpolate(p.value);
-      });
-
-    let body: unknown;
-    const content = interpolate(activeRequest.body.content || '');
-    if (activeRequest.body.type === 'json' && content) {
-      try {
-        body = JSON.parse(content);
-      } catch {
-        body = content;
-      }
-    } else if (activeRequest.body.type === 'text') {
-      body = content;
-    } else if (activeRequest.body.type === 'x-www-form-urlencoded') {
-      const pairs = content.split(/\r?\n/).filter(Boolean).map((line) => line.split('='));
-      body = Object.fromEntries(pairs.map(([k, ...v]) => [k?.trim(), v.join('=').trim()]));
-      headers['Content-Type'] = 'application/x-www-form-urlencoded';
-    } else if (activeRequest.body.type === 'form' || activeRequest.body.type === 'multipart') {
-      const formData = new FormData();
-      content.split(/\r?\n/).filter(Boolean).forEach((line) => {
-        const [k, ...v] = line.split('=');
-        if (k) formData.append(k.trim(), v.join('=').trim());
-      });
-      body = formData;
-    }
-
-    if (activeRequest.auth?.type === 'bearer' && activeRequest.auth.token) {
-      headers.Authorization = `Bearer ${interpolate(activeRequest.auth.token)}`;
-    }
-    if (activeRequest.auth?.type === 'basic') {
-      const encoded = btoa(`${interpolate(activeRequest.auth.username)}:${interpolate(activeRequest.auth.password)}`);
-      headers.Authorization = `Basic ${encoded}`;
-    }
-    if (activeRequest.auth?.type === 'apiKey' && activeRequest.auth.apiKeyHeader) {
-      headers[activeRequest.auth.apiKeyHeader] = interpolate(activeRequest.auth.apiKeyValue);
-    }
-
-    return {
-      method: activeRequest.method,
-      url: interpolate(activeRequest.url),
-      headers,
-      params,
-      body,
-      timeoutMs: requestSettings.timeoutMs,
-    };
-  }, [activeRequest, interpolate, requestSettings.timeoutMs]);
+  const buildRequestPayload = useCallback(
+    () => (activeRequest ? buildPayloadForRequest(activeRequest, interpolate) : null),
+    [activeRequest, interpolate]
+  );
 
   const handleSendRequest = useCallback(async () => {
     if (!activeRequest) return false;
@@ -473,79 +420,98 @@ runScenario(
     toast.message('Request cancelled');
   };
 
+  // Keep the latest values in refs so the schedule timer is not restarted on every render or request.
+  const sendRef = useRef(handleSendRequest);
+  const busyRef = useRef(false);
+  const settingsRef = useRef(requestSettings);
   useEffect(() => {
-    if (scheduleTimerRef.current) {
-      window.clearInterval(scheduleTimerRef.current);
-      scheduleTimerRef.current = null;
-    }
+    sendRef.current = handleSendRequest;
+    busyRef.current = isLoading || isLoadTesting;
+    settingsRef.current = requestSettings;
+  });
 
-    if (!activeRequest || !requestSettings.automation?.enabled) {
+  const automationEnabled = requestSettings.automation?.enabled ?? false;
+  const automationIntervalMs = requestSettings.automation?.intervalMs ?? 60000;
+  const automationMaxRuns = requestSettings.automation?.maxRuns ?? 0;
+  const automationStopOnFailure = requestSettings.automation?.stopOnFailure ?? false;
+  const activeRequestId = activeRequest?.id;
+
+  useEffect(() => {
+    if (!activeRequestId || !automationEnabled) {
       setIsScheduledRunning(false);
-      setScheduledRuns(0);
       return;
     }
 
-    const intervalMs = Math.max(1000, requestSettings.automation.intervalMs || 60000);
-    const maxRuns = Math.max(0, requestSettings.automation.maxRuns || 0);
-    setIsScheduledRunning(true);
-    setScheduledRuns(0);
+    const intervalMs = Math.max(1000, automationIntervalMs || 60000);
+    const maxRuns = Math.max(0, automationMaxRuns || 0);
+    let runs = 0;
+    let stopped = false;
+    let timer: number | null = null;
+
+    const stop = (message: string, isError: boolean) => {
+      stopped = true;
+      if (timer) window.clearInterval(timer);
+      timer = null;
+      scheduleTimerRef.current = null;
+      setIsScheduledRunning(false);
+      const latest = settingsRef.current;
+      updateRequest(activeRequestId, {
+        settings: { ...latest, automation: { ...latest.automation, enabled: false } },
+      });
+      if (isError) toast.error(message);
+      else toast.message(message);
+    };
 
     const run = async () => {
-      if (isLoading || isLoadTesting) return;
-      const passed = await handleSendRequest();
-      if (requestSettings.automation?.stopOnFailure && !passed) {
-        if (scheduleTimerRef.current) {
-          window.clearInterval(scheduleTimerRef.current);
-          scheduleTimerRef.current = null;
-        }
-        setIsScheduledRunning(false);
-        if (activeRequest?.id) {
-          updateRequest(activeRequest.id, {
-            settings: {
-              ...requestSettings,
-              automation: { ...requestSettings.automation, enabled: false },
-            },
-          });
-        }
-        toast.error('Scheduled automation stopped due to failure');
+      if (stopped || busyRef.current) return;
+      const passed = await sendRef.current();
+      if (stopped) return;
+      runs += 1;
+      setScheduledRuns(runs);
+      if (automationStopOnFailure && !passed) {
+        stop('Scheduled automation stopped due to failure', true);
         return;
       }
-      setScheduledRuns((prev) => {
-        const next = prev + 1;
-        if (maxRuns > 0 && next >= maxRuns) {
-          if (scheduleTimerRef.current) {
-            window.clearInterval(scheduleTimerRef.current);
-            scheduleTimerRef.current = null;
-          }
-          setIsScheduledRunning(false);
-          if (activeRequest?.id) {
-            updateRequest(activeRequest.id, {
-              settings: {
-                ...requestSettings,
-                automation: { ...requestSettings.automation, enabled: false },
-              },
-            });
-          }
-          toast.message('Scheduled automation completed');
-        }
-        return next;
-      });
+      if (maxRuns > 0 && runs >= maxRuns) {
+        stop('Scheduled automation completed', false);
+      }
     };
 
+    setIsScheduledRunning(true);
+    setScheduledRuns(0);
     run();
-    scheduleTimerRef.current = window.setInterval(run, intervalMs);
+    timer = window.setInterval(run, intervalMs);
+    scheduleTimerRef.current = timer;
 
     return () => {
-      if (scheduleTimerRef.current) {
-        window.clearInterval(scheduleTimerRef.current);
-        scheduleTimerRef.current = null;
-      }
+      stopped = true;
+      if (timer) window.clearInterval(timer);
+      scheduleTimerRef.current = null;
       setIsScheduledRunning(false);
     };
-  }, [activeRequest?.id, handleSendRequest, isLoadTesting, isLoading, requestSettings, updateRequest]);
+  }, [activeRequestId, automationEnabled, automationIntervalMs, automationMaxRuns, automationStopOnFailure, updateRequest]);
 
   if (!activeRequest) {
-    return <div className="flex-1 flex items-center justify-center bg-background text-muted-foreground">No request selected</div>;
+    const createFirstRequest = () => {
+      const store = useApiStore.getState();
+      if (store.collections.length === 0) store.addCollection('My Workspace');
+      const collectionId = useApiStore.getState().collections[0].id;
+      store.addRequest(collectionId, createBlankRequest());
+    };
+
+    return (
+      <div className="flex-1 flex items-center justify-center bg-background p-6">
+        <div className="text-center space-y-3 max-w-xs">
+          <p className="text-sm font-medium text-foreground">No request open</p>
+          <p className="text-xs text-muted-foreground">
+            Create a request, pick one from the sidebar, or import a Postman, OpenAPI or cURL file.
+          </p>
+          <Button size="sm" onClick={createFirstRequest}>
+            <Plus className="h-4 w-4 mr-1" />New request
+          </Button>
+        </div>
+      </div>
+    );
   }
 
   const envSections: { title: string; scope: 'global' | 'workspace' | 'collection' | 'request'; rows: EnvVariable[]; description: string }[] = [
@@ -558,15 +524,13 @@ runScenario(
   return (
     <div className="flex-1 flex flex-col bg-background">
       <div className="p-3 border-b border-border bg-card space-y-2 text-xs">
-        <div className="flex items-start justify-between gap-2 flex-wrap">
-          <Input
-            placeholder="Request name"
-            value={activeRequest.name}
-            onChange={(e) => updateField('name', e.target.value)}
-            className="max-w-xs font-medium h-8 text-xs"
-          />
-          <div className="text-[11px] text-muted-foreground">Auto-save • ⌘/Ctrl+Enter Send • ⌘/Ctrl+S Save</div>
-        </div>
+        <Input
+          placeholder="Request name"
+          aria-label="Request name"
+          value={activeRequest.name}
+          onChange={(e) => updateField('name', e.target.value)}
+          className="max-w-xs font-medium h-8 text-xs"
+        />
 
         <div className="flex items-center gap-2 flex-wrap">
           <Select value={activeRequest.method} onValueChange={(value) => updateField('method', value)}>
@@ -584,18 +548,32 @@ runScenario(
             placeholder="Enter URL"
             value={activeRequest.url}
             onChange={(e) => updateField('url', e.target.value)}
+            aria-label="Request URL"
             className="flex-1 min-w-[180px] font-mono text-xs h-8"
           />
 
-          <Input
-            type="number"
-            min={1000}
-            step={500}
-            value={requestSettings.timeoutMs}
-            onChange={(e) => updateField('settings', { ...requestSettings, timeoutMs: Math.max(1000, Number(e.target.value) || 30000) })}
-            className="w-32 text-xs h-8"
-            placeholder="Timeout (ms)"
-          />
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button variant="outline" size="icon" className="h-8 w-8" title="Request settings" aria-label="Request settings">
+                <Settings2 className="h-4 w-4" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-64 space-y-2 text-xs">
+              <p className="font-medium">Request settings</p>
+              <div className="space-y-1">
+                <Label htmlFor="request-timeout" className="text-xs text-muted-foreground">Timeout (ms)</Label>
+                <Input
+                  id="request-timeout"
+                  type="number"
+                  min={1000}
+                  step={500}
+                  value={requestSettings.timeoutMs}
+                  onChange={(e) => updateField('settings', { ...requestSettings, timeoutMs: Math.max(1000, Number(e.target.value) || 30000) })}
+                  className="text-xs h-8"
+                />
+              </div>
+            </PopoverContent>
+          </Popover>
 
           {isLoading && (
             <Button variant="outline" onClick={cancelRequest}>
@@ -617,7 +595,7 @@ runScenario(
 
       <div className="flex-1 overflow-hidden">
         <Tabs defaultValue="params" className="h-full flex flex-col">
-          <TabsList className="flex w-full h-auto justify-start gap-1 overflow-x-auto whitespace-nowrap rounded-none border-b border-border bg-muted/70 p-1">
+          <TabsList className="flex w-full h-auto flex-wrap justify-start gap-1 rounded-none border-b border-border bg-muted/70 p-1">
             <TabsTrigger className="shrink-0" value="params">Query Params ({enabledParamsCount})</TabsTrigger>
             <TabsTrigger className="shrink-0" value="headers">Headers ({enabledHeadersCount})</TabsTrigger>
             <TabsTrigger className="shrink-0" value="body">Body</TabsTrigger>
